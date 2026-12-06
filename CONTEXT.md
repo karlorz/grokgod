@@ -17,7 +17,11 @@ on `grok update` / `grokgod update`. Current set: `0001-normalize-plugin-skill-j
 `0016-credit-limit-switch-model`, `0017-welcome-logo-chat-accent`,
 `0018-gemini-option-enum-null-schema`, `0019-plan-mode-globset-dependency`,
 `0020-switch-model-complete-test-model-choice`,
-`0021-idle-resume-ignore-context-window-downgrade`.
+`0021-idle-resume-ignore-context-window-downgrade`,
+`0022-background-task-process-group-cleanup`, `0023-usage-limit-retry-prompt-lifetime`,
+`0024-content-filter-turn-recovery`, `0025-mcp-elicitation-persist`,
+`0026-cua-turn-end-release`, `0027-ask-question-timeout-metadata`,
+`0028-ask-question-activity-ack`, `0029-chat-finish-reason-unknown-variant`.
 _Avoid_: Mach-O hex edit, plugin.json rewrite as the engine fix
 
 **Patch registry**:
@@ -107,6 +111,18 @@ fail-closed. Stacks after 0001–0009; does not rewrite 0006 or 0009.
 _Avoid_: folding into `deserialize_response_event`, `DefaultOnError`,
 inventing identity fields, generating this patch against clean-pin
 `client.rs` (hunks fight 0006)
+
+**Chat finish_reason unknown variant**:
+Chat Completions `finish_reason` handling in grokgod `0029`, sibling of
+0010 in the same `deserialize_chat_completion_chunk` helper (and the
+non-stream `ChatCompletionResponse` parse). `error` is an upstream
+mid-generation failure and becomes retryable `SamplingError::StreamError`;
+`repeat` rewrites to `stop`; any other unknown value stays
+`Serialization` (fail-closed). Either 0010 or 0029 class runs one combined
+sanitize pass so a missing `index` plus `error` cannot slip past serde's
+first error. The 0010 patch file stays byte-identical.
+_Avoid_: `#[serde(other)]` on `FinishReason`, remapping `error` to `stop`,
+retrying arbitrary unknown values, inventing identity fields
 
 **Same-session compaction warning**:
 `0013-same-session-compaction-warning` keeps a separate persisted count of successful compactions in the current session. It warns at the configured limit (default 3; `0` disables) using existing prompt-adjacent notice chrome, then recommends saving SkillWiki progress and handing off to a new session at the next round. An always-on builtin status-line item `compacts` paints `C0`, `C1`, … from the persisted count (resume-safe, not only after the next `/compact`); amber at the same limit. grokgod install merges `compacts` into `~/.grok/config.toml` `[ui.status_line]` when that section is missing or already `type = "builtin"` with an `items` list that lacks it. `/context` Turn is a chat/request prompt index, not this counter; the existing header remains the single default context indicator. This is separate from `0010`, which only handles compact Chat Completions JSON parsing.

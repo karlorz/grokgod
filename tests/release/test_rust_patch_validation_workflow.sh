@@ -123,7 +123,7 @@ require(
 assert content.count("cargo test -p xai-grok-tools --lib") == len(registry_tests) + 1, (
     "workflow must contain three registry commands and focused question tests"
 )
-for patch_id in ("0027", "0028"):
+for patch_id in ("0027", "0028", "0029"):
     assert f"sh tests/patches/test_{patch_id}_apply.sh" in test_content, (
         f"patch {patch_id} apply test must run in repository CI"
     )
