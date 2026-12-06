@@ -1,0 +1,285 @@
+diff --git a/crates/codegen/xai-grok-sampler/src/client.rs b/crates/codegen/xai-grok-sampler/src/client.rs
+index da9a86b..6ef5ff5 100644
+--- a/crates/codegen/xai-grok-sampler/src/client.rs
++++ b/crates/codegen/xai-grok-sampler/src/client.rs
+@@ -21,6 +21,7 @@ use reqwest::header::{
+     ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+     USER_AGENT,
+ };
++use serde::de::DeserializeOwned;
+ use serde::{Deserialize, Serialize};
+ use tracing::Instrument;
+ 
+@@ -223,34 +224,64 @@ pub(crate) fn deserialize_response_event(data: &str) -> Result<rs::ResponseStrea
+ 
+ /// Deserialize a Chat Completions SSE chunk.
+ ///
+-/// Strict parse first. On missing-field or JSON-null errors, apply an
+-/// allowlisted compact-JSON policy (choice/tool-call `index`, empty
+-/// `delta`, usage ints) and retry once. Identity fields (`id`, `object`,
+-/// `created`, `model`) and tool-call `id` are never invented.
++/// Strict parse first. On 0010 compact-JSON errors (missing field / JSON null)
++/// or 0029 unknown `FinishReason` variants, parse `Value` once, run both
++/// sanitizers, then retry typed deserialize. `finish_reason: "error"` becomes
++/// a retryable [`SamplingError::StreamError`]. `repeat` rewrites to `stop`.
++/// Identity fields (`id`, `object`, `created`, `model`) and tool-call `id`
++/// are never invented.
+ fn deserialize_chat_completion_chunk(data: &str) -> Result<ChatCompletionChunk> {
+     match serde_json::from_str::<ChatCompletionChunk>(data) {
+         Ok(chunk) => Ok(chunk),
++        Err(first_err) => deserialize_chat_completions_after_error(data, first_err),
++    }
++}
++
++fn deserialize_chat_completion_response(bytes: &[u8]) -> Result<ChatCompletionResponse> {
++    match serde_json::from_slice::<ChatCompletionResponse>(bytes) {
++        Ok(response) => Ok(response),
+         Err(first_err) => {
+-            if is_compact_retryable_chat_chunk_error(&first_err) {
+-                if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(data) {
+-                    sanitize_chat_completion_chunk_compact(&mut value);
+-                    if let Ok(chunk) = ChatCompletionChunk::deserialize(&value) {
+-                        tracing::warn!(
+-                            error = %first_err,
+-                            "Retrying ChatCompletionChunk deserialize after compact-JSON sanitize"
+-                        );
+-                        return Ok(chunk);
+-                    }
++            let data = String::from_utf8_lossy(bytes);
++            deserialize_chat_completions_after_error(&data, first_err)
++        }
++    }
++}
++
++fn deserialize_chat_completions_after_error<T: DeserializeOwned>(
++    data: &str,
++    first_err: serde_json::Error,
++) -> Result<T> {
++    let compact = is_compact_retryable_chat_chunk_error(&first_err);
++    let finish = is_unknown_finish_reason_error(&first_err);
++    if compact || finish {
++        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(data) {
++            sanitize_chat_completion_chunk_compact(&mut value);
++            apply_finish_reason_policy(&mut value)?;
++            match T::deserialize(&value) {
++                Ok(parsed) => {
++                    tracing::warn!(
++                        error = %first_err,
++                        "Retrying Chat Completions deserialize after compact-JSON and/or finish_reason sanitize"
++                    );
++                    return Ok(parsed);
++                }
++                Err(last_err) => {
++                    tracing::error!(
++                        error = %last_err,
++                        raw_data = %data,
++                        "Failed to deserialize Chat Completions payload after sanitize"
++                    );
++                    return Err(SamplingError::Serialization(last_err));
+                 }
+             }
+-            tracing::error!(
+-                error = %first_err,
+-                raw_data = %data,
+-                "Failed to deserialize ChatCompletionChunk from stream"
+-            );
+-            Err(SamplingError::Serialization(first_err))
+         }
+     }
++    tracing::error!(
++        error = %first_err,
++        raw_data = %data,
++        "Failed to deserialize Chat Completions payload"
++    );
++    Err(SamplingError::Serialization(first_err))
+ }
+ 
+ fn is_compact_retryable_chat_chunk_error(err: &serde_json::Error) -> bool {
+@@ -258,6 +289,64 @@ fn is_compact_retryable_chat_chunk_error(err: &serde_json::Error) -> bool {
+     msg.contains("missing field") || msg.contains("invalid type: null")
+ }
+ 
++fn is_unknown_finish_reason_error(err: &serde_json::Error) -> bool {
++    let msg = err.to_string();
++    msg.contains("unknown variant")
++        && msg.contains("stop")
++        && msg.contains("length")
++        && msg.contains("tool_calls")
++        && msg.contains("content_filter")
++        && msg.contains("function_call")
++}
++
++/// Rewrite allowlisted unknown `finish_reason` values. `error` is an upstream
++/// failure and becomes retryable [`SamplingError::StreamError`]. `repeat`
++/// becomes `stop`. Any other unknown string is left for fail-closed retry.
++fn apply_finish_reason_policy(value: &mut serde_json::Value) -> Result<()> {
++    let model = value
++        .get("model")
++        .and_then(serde_json::Value::as_str)
++        .unwrap_or("unknown")
++        .to_string();
++    let Some(choices) = value.get_mut("choices").and_then(|v| v.as_array_mut()) else {
++        return Ok(());
++    };
++    for choice in choices {
++        let Some(choice_obj) = choice.as_object_mut() else {
++            continue;
++        };
++        let Some(reason) = choice_obj
++            .get("finish_reason")
++            .and_then(serde_json::Value::as_str)
++            .map(str::to_owned)
++        else {
++            continue;
++        };
++        match reason.as_str() {
++            "error" => {
++                return Err(SamplingError::StreamError {
++                    error_type: "upstream_finish_reason".to_string(),
++                    message: format!("upstream finish_reason error (model={model})"),
++                    code: None,
++                });
++            }
++            "repeat" => {
++                tracing::warn!(
++                    original = "repeat",
++                    model = %model,
++                    "Rewriting Chat Completions finish_reason repeat to stop"
++                );
++                choice_obj.insert(
++                    "finish_reason".to_string(),
++                    serde_json::Value::String("stop".to_string()),
++                );
++            }
++            _ => {}
++        }
++    }
++    Ok(())
++}
++
+ fn fill_u32_if_null_or_missing(obj: &mut serde_json::Map<String, serde_json::Value>, key: &str) {
+     match obj.get(key) {
+         None | Some(serde_json::Value::Null) => {
+@@ -1108,16 +1197,7 @@ impl SamplingClient {
+             });
+         }
+ 
+-        let completion = serde_json::from_slice::<ChatCompletionResponse>(&bytes).map_err(|e| {
+-            let raw_body = String::from_utf8_lossy(&bytes);
+-            tracing::error!(
+-                error = %e,
+-                raw_body = %raw_body,
+-                "Failed to deserialize ChatCompletionResponse"
+-            );
+-            SamplingError::Serialization(e)
+-        })?;
+-        Ok(completion)
++        deserialize_chat_completion_response(&bytes)
+     }
+ 
+     // =========================================================================
+@@ -3998,4 +4078,104 @@ mod tests {
+             "wrong type for index must stay an error"
+         );
+     }
++
++    #[test]
++    fn deserialize_chat_completion_chunk_error_finish_reason_is_retryable_stream_error() {
++        let json = r#"{"id":"chatcmpl-err","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{},"finish_reason":"error"}]}"#;
++        let err = deserialize_chat_completion_chunk(json)
++            .expect_err("finish_reason error must be StreamError");
++        assert!(err.is_retryable(), "upstream finish_reason error must retry");
++        match err {
++            SamplingError::StreamError { error_type, message, code } => {
++                assert_eq!(error_type, "upstream_finish_reason");
++                assert!(message.contains("deepseek-v4.1-flash"), "{message}");
++                assert!(code.is_none());
++            }
++            other => panic!("expected StreamError, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn deserialize_chat_completion_chunk_repeat_finish_reason_rewrites_to_stop() {
++        let json = r#"{"id":"chatcmpl-repeat","object":"chat.completion.chunk","created":1,"model":"kimi-for-coding","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"repeat"}]}"#;
++        let chunk = deserialize_chat_completion_chunk(json)
++            .expect("repeat should rewrite to stop");
++        assert_eq!(
++            chunk.choices[0].finish_reason,
++            Some(xai_grok_sampling_types::FinishReason::Stop)
++        );
++    }
++
++    #[test]
++    fn deserialize_chat_completion_chunk_stop_finish_reason_unchanged() {
++        let json = r#"{"id":"chatcmpl-stop","object":"chat.completion.chunk","created":1,"model":"deepseek-v4-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
++        let chunk = deserialize_chat_completion_chunk(json).expect("stop must parse");
++        assert_eq!(
++            chunk.choices[0].finish_reason,
++            Some(xai_grok_sampling_types::FinishReason::Stop)
++        );
++    }
++
++    #[test]
++    fn deserialize_chat_completion_chunk_unknown_finish_reason_fails_closed() {
++        let json = r#"{"id":"chatcmpl-weird","object":"chat.completion.chunk","created":1,"model":"deepseek-v4-flash","choices":[{"index":0,"delta":{},"finish_reason":"not-a-reason"}]}"#;
++        let err = deserialize_chat_completion_chunk(json)
++            .expect_err("unknown finish_reason must fail closed");
++        assert!(
++            !err.is_retryable(),
++            "unknown finish_reason must stay non-retryable Serialization"
++        );
++        match err {
++            SamplingError::Serialization(_) => {}
++            other => panic!("expected Serialization, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn deserialize_chat_completion_chunk_missing_index_plus_error_is_stream_error() {
++        let json = r#"{"id":"chatcmpl-both","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[{"delta":{},"finish_reason":"error"}]}"#;
++        let err = deserialize_chat_completion_chunk(json)
++            .expect_err("combined missing index and error must be StreamError");
++        assert!(err.is_retryable());
++        match err {
++            SamplingError::StreamError { error_type, .. } => {
++                assert_eq!(error_type, "upstream_finish_reason");
++            }
++            other => panic!("expected StreamError, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn deserialize_chat_completion_chunk_missing_index_plus_repeat_is_stop() {
++        let json = r#"{"id":"chatcmpl-both-repeat","object":"chat.completion.chunk","created":1,"model":"kimi-for-coding","choices":[{"delta":{"content":"ok"},"finish_reason":"repeat"}]}"#;
++        let chunk = deserialize_chat_completion_chunk(json)
++            .expect("combined missing index and repeat should deserialize");
++        assert_eq!(chunk.choices[0].index, 0);
++        assert_eq!(
++            chunk.choices[0].finish_reason,
++            Some(xai_grok_sampling_types::FinishReason::Stop)
++        );
++    }
++
++    #[test]
++    fn deserialize_chat_completion_response_error_and_repeat_match_chunk_policy() {
++        let error_json = br#"{"id":"chatcmpl-ns-err","object":"chat.completion","created":1,"model":"deepseek-v4.1-flash","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"error"}]}"#;
++        let err = deserialize_chat_completion_response(error_json)
++            .expect_err("non-stream error must be StreamError");
++        assert!(err.is_retryable());
++        match err {
++            SamplingError::StreamError { error_type, .. } => {
++                assert_eq!(error_type, "upstream_finish_reason");
++            }
++            other => panic!("expected StreamError, got {other:?}"),
++        }
++
++        let repeat_json = br#"{"id":"chatcmpl-ns-repeat","object":"chat.completion","created":1,"model":"kimi-for-coding","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"repeat"}]}"#;
++        let response = deserialize_chat_completion_response(repeat_json)
++            .expect("non-stream repeat should rewrite to stop");
++        assert_eq!(
++            response.choices[0].finish_reason,
++            Some(xai_grok_sampling_types::FinishReason::Stop)
++        );
++    }
+ }

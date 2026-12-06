@@ -14,6 +14,7 @@ Patch `0025` additionally exposes `0025-mcp-elicitation-persist: applied|missing
 Patch `0026` additionally exposes `0026-cua-turn-end-release: applied|missing`.
 Patch `0027` additionally exposes `0027-ask-question-timeout-metadata: applied|missing`.
 Patch `0028` additionally exposes `0028-ask-question-activity-ack: applied|missing`.
+Patch `0029` additionally exposes `0029-chat-finish-reason-unknown-variant: applied|missing`.
 
 ## Keep — grok-build source patch (re-apply on update)
 
@@ -48,6 +49,7 @@ Patch `0028` additionally exposes `0028-ask-question-activity-ack: applied|missi
 | `0027` | `patches/0027-ask-question-timeout-metadata.patch` | Add an optional `timeout: { deadlineUnixMs, action }` countdown to the `x.ai/ask_user_question` ACP request, omitted when the timer is disabled; the native tool derives it from the effective params that arm its monotonic timer and the coordinator forwards it verbatim | CodexHost renders a native question deadline only if the wire carries one. Deriving it in the tool keeps config resolution in a single place and leaves the native timer authoritative; a client-side countdown is cosmetic. |
 
 | `0028` | `patches/0028-ask-question-activity-ack.patch` | Acknowledge native question activity resets with the effective deadline and advertise optional `resetOnActivity` | Desktop countdowns must follow the native timer after interaction, respecting native reset configuration without optimistic client-side resets. |
+| `0029` | `patches/0029-chat-finish-reason-unknown-variant.patch` | Chat Completions unknown `finish_reason`: `error` is retryable StreamError, `repeat` rewrites to `stop`, other unknown values fail closed | CPA/FreeTier/DeepSeek and non-FreeTier kimi streams return HTTP 200 with non-OpenAI finish_reason values; serde abort was fatal and dropped a mid-generation failure |
 
 Base SHA: see `patches/README.md` (`2bdd1d6a`). Source mode still tracks the moving `origin/main`; this is the patch-authorship pin. Fail closed on `git apply --check`. Daily CI `.github/workflows/compat-daily.yml` runs `git apply --check` of `patches/*.patch` against latest `xai-org/grok-build` `origin/main`.
 
